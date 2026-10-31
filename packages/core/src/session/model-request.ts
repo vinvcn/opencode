@@ -28,6 +28,7 @@ import { Cause, Context, Effect, Layer, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
+import { Image } from "../image.js"
 import { Instructions } from "../instructions/index.js"
 import { Permission } from "../permission.js"
 import { PluginHooks } from "../plugin/hooks.js"
@@ -221,6 +222,72 @@ export const boundImages = (messages: LLMRequest["messages"]) => {
   })
 }
 
+// Images and PDFs both become media parts at the provider, so both count toward a per-request image budget.
+const isCountedImage = (mime: string) => {
+  const lower = mime.toLowerCase()
+  return lower.startsWith("image/") || lower === "application/pdf"
+}
+
+const imageOmittedNote = (max: number, name: string | undefined) =>
+  `[This image${name ? ` "${name}"` : ""} was removed because the request reached the ${max}-image limit and only the ${max} most recent images stay in context. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]`
+
+const imageBudgetFullNote = (max: number) =>
+  `[Image budget full: ${max}/${max} images in this request. The next image added will omit the oldest in-context image. Record findings from images as text promptly.]`
+
+/** Appends the budget-full note to the newest tool result that carries a counted image. */
+const flagImageBudgetFull = (messages: LLMRequest["messages"], max: number) => {
+  for (let m = messages.length - 1; m >= 0; m--) {
+    const content = messages[m]!.content
+    for (let p = content.length - 1; p >= 0; p--) {
+      const part = content[p]!
+      if (part.type !== "tool-result" || part.result.type !== "content") continue
+      if (!part.result.value.some((item) => item.type === "file" && isCountedImage(item.mime))) continue
+      const value: Array<Content> = [...part.result.value, { type: "text", text: imageBudgetFullNote(max) }]
+      return messages.map((message, i) =>
+        i === m
+          ? new Message({
+              ...message,
+              content: content.map((item, j) => (j === p ? { ...part, result: { ...part.result, value } } : item)),
+            })
+          : message,
+      )
+    }
+  }
+  return messages
+}
+
+/**
+ * Keeps only the newest `max` images (and PDFs, which lower as media too) per outgoing request,
+ * replacing the oldest with omission notes. Lets a session work with more images over time than
+ * the provider accepts in one request, per `media.image.max_per_request`.
+ */
+export const boundImagesPerRequest = (messages: LLMRequest["messages"], max: number) => {
+  let count = 0
+  for (const message of messages)
+    for (const part of message.content) {
+      if (part.type === "media") {
+        if (isCountedImage(part.media.mediaType)) count++
+      } else if (part.type === "tool-result" && part.result.type === "content") {
+        for (const item of part.result.value) if (item.type === "file" && isCountedImage(item.mime)) count++
+      }
+    }
+  if (count < max) return messages
+
+  const cut = count - max
+  let index = 0
+  const bounded =
+    cut > 0
+      ? replaceMedia(messages, (media) =>
+          isCountedImage(media.mime) && index++ < cut ? imageOmittedNote(max, media.name) : undefined,
+        )
+      : messages
+  // At the cap, tell the model at its most recent image read that the next one evicts.
+  return flagImageBudgetFull(bounded, max)
+}
+
+const imageBudgetGuidance = (max: number) =>
+  `- Image budget: at most ${max} images per request (media.image.max_per_request), counting all images still in context from earlier turns, including tool results and PDFs. Only the ${max} most recent are kept; older ones become omission notes. Read images in small batches and record findings as text promptly, so an omitted image loses nothing that matters.`
+
 type Definitions = PluginHooks.Domains["session"]["context"]["tools"]
 
 /** Builds the model request for each session flow. Each entry runs its own plugin hook. */
@@ -239,6 +306,7 @@ export const layer = Layer.effect(
     const hooks = yield* PluginHooks.Service
     const transport = yield* SessionModelTransport.Service
     const app = yield* App.Metadata
+    const image = yield* Image.Service
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
       S extends SessionRequest & { tools?: Definitions },
     >(kind: SessionRequestKind, input: Input, shape: (draft: SessionRequest, tools: Definitions) => Effect.Effect<S>) {
@@ -288,6 +356,9 @@ export const layer = Layer.effect(
       const generation = Object.fromEntries(entries.filter(([k]) => GENERATION_KEYS.has(k))) as GenerationOptionsFields
       const providerOptions = Object.fromEntries(entries.filter(([k]) => !GENERATION_KEYS.has(k)))
       const affinity = SessionAffinity.get(session)
+      const { maxPerRequest } = yield* image.limits
+      const lowered = unsupportedParts(shaped.messages, model.capabilities, model.model.provider)
+      const budgeted = maxPerRequest === undefined ? lowered : boundImagesPerRequest(lowered, maxPerRequest)
       const base = ai.request({
         model: model.model,
         http: {
@@ -306,8 +377,11 @@ export const layer = Layer.effect(
         // TODO: Persist cache lineage so nested forks reuse the root session's cache key.
         promptCacheKey: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,
         cache: model.cache?.ttl === undefined ? undefined : { ttl: model.cache.ttl },
-        system: shaped.system,
-        messages: boundImages(unsupportedParts(shaped.messages, model.capabilities, model.model.provider)),
+        system:
+          kind === "primary" && maxPerRequest !== undefined
+            ? [...shaped.system, SystemPart.make(imageBudgetGuidance(maxPerRequest))]
+            : shaped.system,
+        messages: boundImages(budgeted),
         tools: Array.from(hooked, ([name, t]) => ({ ...t, name })),
         toolChoice: input.toolChoice,
         generation: Object.keys(generation).length === 0 ? undefined : generation,
@@ -435,5 +509,5 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [PluginHooks.node, SessionModelTransport.node, App.node],
+  deps: [PluginHooks.node, SessionModelTransport.node, App.node, Image.node],
 })
