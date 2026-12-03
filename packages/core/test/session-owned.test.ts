@@ -124,7 +124,7 @@ const setup = Effect.fnUntraced(function* (options?: {
   })
   const services = Layer.mergeAll(
     Layer.succeed(PluginHooks.Service, hooks),
-    Layer.mock(Image.Service, {}),
+    Layer.mock(Image.Service, { limits: Effect.succeed({ autoResize: true, maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 5 * 1024 * 1024 }) }),
     options?.shell ?? Layer.mock(Shell.Service, {}),
   )
   const servicesFor = (ref: Location.Ref) => {

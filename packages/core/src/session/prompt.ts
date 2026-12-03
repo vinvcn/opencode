@@ -22,6 +22,10 @@ import { SessionStored } from "./stored.js"
 // Image types the resizer can decode; others such as HEIC and AVIF go to the provider unchanged.
 const RESIZABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"])
 
+// Attachments lowered as media parts (the image mimes `attachmentContent` lowers, plus PDFs); each
+// counts toward `media.image.max_per_request`.
+const BUDGET_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"])
+
 export type Input = {
   text: string
   files?: PromptInput.Prompt["files"]
@@ -55,6 +59,17 @@ export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
   const files = input.files
     ? yield* Effect.forEach(input.files, materializeAttachment, { concurrency: 8 })
     : undefined
+  // One prompt's own attachments are all "newest", so no rolling window can fit them under the budget.
+  if (files) {
+    const image = yield* Image.Service
+    const { maxPerRequest } = yield* image.limits
+    const counted = files.filter((file) => BUDGET_MIMES.has(file.mime)).length
+    if (maxPerRequest !== undefined && counted > maxPerRequest)
+      return yield* new AttachmentError({
+        uri: "prompt attachments",
+        message: `Prompt carries ${counted} image${counted === 1 ? "" : "s"} or PDFs, above the ${maxPerRequest} per request limit (media.image.max_per_request): send fewer attachments.`,
+      })
+  }
   const requested = input.skills
   const selected = yield* Effect.gen(function* () {
     if (!requested?.length) return undefined

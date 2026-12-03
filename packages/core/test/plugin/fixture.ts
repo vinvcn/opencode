@@ -16,6 +16,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Form } from "@opencode/core/form"
 import { Generate } from "@opencode/core/generate"
+import { Image } from "@opencode/core/image"
 import { Integration } from "@opencode/core/integration"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
@@ -102,6 +103,7 @@ export const makePluginTestLayer = (permission = permissionLayer, generate = gen
       Bus.node,
       Form.node,
       Generate.node,
+      Image.node,
       LayerNodePlatform.httpClient,
       Plugin.node,
       Agent.node,

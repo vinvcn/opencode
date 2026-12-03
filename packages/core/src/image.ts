@@ -37,6 +37,8 @@ export type Limits = {
   maxWidth: number
   maxHeight: number
   maxBase64Bytes: number
+  /** Per-request image budget from `media.image.max_per_request`; undefined disables the budget. */
+  maxPerRequest?: number | undefined
 }
 
 export type Editor = {
@@ -44,6 +46,8 @@ export type Editor = {
 }
 
 export interface Interface extends State.Transformable<Editor> {
+  /** The currently configured limits, including the optional per-request image budget. */
+  readonly limits: Effect.Effect<Limits>
   readonly normalize: (
     resource: string,
     content: FileSystem.Content & { readonly encoding: "base64" },
@@ -72,6 +76,7 @@ const layer = Layer.effect(
           if (limits.maxWidth !== undefined) editor.maxWidth = limits.maxWidth
           if (limits.maxHeight !== undefined) editor.maxHeight = limits.maxHeight
           if (limits.maxBase64Bytes !== undefined) editor.maxBase64Bytes = limits.maxBase64Bytes
+          if (limits.maxPerRequest !== undefined) editor.maxPerRequest = limits.maxPerRequest
         },
       }),
     })
@@ -88,7 +93,7 @@ const layer = Layer.effect(
       const normalize = yield* loadAdapter
       return yield* normalize(resource, content, state.get())
     })
-    return Service.of({ transform: state.transform, reload: state.reload, normalize })
+    return Service.of({ transform: state.transform, reload: state.reload, limits: Effect.sync(() => state.get()), normalize })
   }),
 )
 

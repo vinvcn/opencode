@@ -76,6 +76,18 @@ const execution = Layer.succeed(
   }),
 )
 const mediaDirectory = "/media"
+// A location whose Image service is configured with a 1-image per-request budget.
+const budgetDirectory = "/budget"
+const imageLimits = (maxPerRequest?: number) =>
+  Effect.succeed({ autoResize: true, maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 5 * 1024 * 1024, maxPerRequest })
+const imageMock = (maxPerRequest?: number) =>
+  Layer.mock(Image.Service, {
+    limits: imageLimits(maxPerRequest),
+    normalize: (resource, content) =>
+      content.mime === "image/heic"
+        ? Effect.fail(new Image.DecodeError({ resource }))
+        : Effect.succeed(content.content.length > 5 * 1024 * 1024 ? { ...content, content: "AA==" } : content),
+  })
 // A location whose instance fails to boot, the way a bad config or unreadable directory does: as a defect.
 const brokenDirectory = "/broken"
 const mediaBlob = Config.testLayer([
@@ -100,12 +112,7 @@ const locations = makeGlobalNode({
             LayerNode.compile(LayerNode.group([PluginHooks.node, Skill.node]), {
               replacements: [Bus.node.replace(Layer.succeed(Bus.Service, bus))],
             }),
-            Layer.mock(Image.Service, {
-              normalize: (resource, content) =>
-                content.mime === "image/heic"
-                  ? Effect.fail(new Image.DecodeError({ resource }))
-                  : Effect.succeed(content.content.length > 5 * 1024 * 1024 ? { ...content, content: "AA==" } : content),
-            }),
+            ref.directory === budgetDirectory ? imageMock(1) : imageMock(),
             Layer.mock(Snapshot.Service, {
               capture: () => Effect.undefined,
               restore: () => Effect.void,
@@ -859,6 +866,38 @@ describe("Session.prompt", () => {
         _tag: "Session.AttachmentError",
         uri: "inline attachment",
         message: "Attachment exceeds the 20971520 byte limit: inline attachment",
+      })
+    }),
+  )
+
+  it.effect("rejects prompts carrying more images than the per-request budget", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const { db } = yield* Database.Service
+      const budgetSession = Session.ID.make("ses_budget_test")
+      yield* db
+        .insert(SessionTable)
+        .values({ id: budgetSession, project_id: Project.ID.global, slug: "budget", directory: budgetDirectory, title: "budget", version: "test" })
+        .run()
+        .pipe(Effect.orDie)
+      const session = yield* Session.Service
+      const png = `data:image/png;base64,${pngBase64}`
+
+      const error = yield* session
+        .prompt({
+          sessionID: budgetSession,
+          text: "Inspect these",
+          files: [
+            { uri: png, name: "one.png" },
+            { uri: png, name: "two.png" },
+          ],
+          resume: false,
+        })
+        .pipe(Effect.flip)
+
+      expect(error).toMatchObject({
+        _tag: "Session.AttachmentError",
+        message: expect.stringContaining("media.image.max_per_request"),
       })
     }),
   )
